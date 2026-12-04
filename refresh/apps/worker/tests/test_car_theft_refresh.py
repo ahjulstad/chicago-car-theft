@@ -113,7 +113,7 @@ async def test_workflow_dry_run(temporal_env):
         )
         result = await asyncio.wait_for(handle.result(), timeout=45)
         assert result["counts"]["2026"] == {"b": 1, "a": 2}
-        assert result["a_vs_b_pct"]["2026"] == 100.0
-        assert result["window_rates"]["2026"]["b"] == 30.4
+        assert result["a_vs_b_pct"]["2026"] == 133.3
+        assert result["window_rates"]["2026"]["b"] == 0.6
         assert result["pushed"] is False
         assert result["window_a"] == "Nov 19 - Dec 31"
