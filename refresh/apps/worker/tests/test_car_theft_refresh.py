@@ -9,63 +9,73 @@ from worker.workflows import car_theft_refresh as mod
 WORKFLOW_EXECUTION_TIMEOUT = timedelta(seconds=30)
 
 
-def test_compute_window_rolling():
-    start, end, pstart, pend = mod.compute_window(date(2026, 12, 9), 92)
-    assert end == date(2026, 12, 9)
-    assert start == date(2026, 9, 8)
-    assert pstart == date(2025, 9, 8)
-    assert pend == date(2025, 12, 9)
+def test_year_windows():
+    w = mod.year_windows(2026)
+    assert w["fetch_start"] == date(2026, 10, 1)
+    assert w["fetch_end"] == date(2027, 1, 1)
+    assert w["b_start"] == date(2026, 10, 1)
+    assert w["b_end"] == date(2026, 11, 19)
+    assert w["a_start"] == date(2026, 11, 19)
+    assert w["a_end"] == date(2027, 1, 1)
 
 
-def test_compute_window_leap_day_prior_year():
-    _start, _end, pstart, pend = mod.compute_window(date(2028, 3, 1), 1)
-    assert pstart == date(2027, 2, 28)
-    assert pend == date(2027, 3, 1)
-
-
-def test_summarize():
+def test_split_windows():
     rows = [
-        {"arrest": "true"},
-        {"arrest": "false"},
-        {"arrest": "false"},
-        {"arrest": "false"},
+        {"date": "2026-10-15T10:00:00.000"},
+        {"date": "2026-11-18T23:59:00.000"},
+        {"date": "2026-11-19T00:01:00.000"},
+        {"date": "2026-12-31T12:00:00.000"},
+        {"date": "2027-01-01T00:00:00.000"},
     ]
-    stats = mod.summarize(rows, rows[:2])
-    assert stats["total"] == 4
-    assert stats["prior_year_total"] == 2
-    assert stats["yoy_pct"] == 100.0
-    assert stats["arrest_rate_pct"] == 25.0
+    b, a = mod.split_windows(rows, 2026)
+    assert len(b) == 2
+    assert len(a) == 2
 
 
-@workflows.activity(name="fetch-mv-thefts")
+def test_a_vs_b():
+    assert mod.a_vs_b([1, 2, 3, 4], [1, 2, 3, 4, 5]) == 25.0
+    assert mod.a_vs_b([], [1]) == 0.0
+
+
+@workflows.activity(name="fetch-year-range")
 async def stub_fetch(start: str, end: str) -> list[dict]:
     return [
         {
-            "date": f"{start}T10:00:00.000",
+            "date": "2026-10-15T10:00:00.000",
             "description": "AUTOMOBILE",
             "arrest": "false",
             "community_area": "25",
             "location_description": "STREET",
         },
         {
-            "date": f"{start}T11:00:00.000",
+            "date": "2026-11-19T10:00:00.000",
             "description": "AUTOMOBILE",
             "arrest": "true",
             "community_area": "25",
             "location_description": "STREET",
         },
+        {
+            "date": "2026-12-05T10:00:00.000",
+            "description": "AUTOMOBILE",
+            "arrest": "false",
+            "community_area": "8",
+            "location_description": "STREET",
+        },
     ]
 
 
-@workflows.activity(name="build-dashboard")
-async def stub_build(
-    rows: list[dict], rows_prev: list[dict], window_start: str, window_end: str
-) -> dict:
+@workflows.activity(name="build-compare-dashboard")
+async def stub_build(year_rows: dict, years: list, run_date: str) -> dict:
+    counts = {}
+    pct = {}
+    for y in years:
+        b, a = mod.split_windows(year_rows[str(y)], y)
+        counts[str(y)] = mod.count_rows(b, a)
+        pct[str(y)] = mod.a_vs_b(b, a)
     return {
-        "stats": mod.summarize(rows, rows_prev),
-        "files": {"mv-theft-x/dash.png": "aGVsbG8="},
-        "dir": "mv-theft-x",
-        "png": "dash.png",
+        "counts": counts,
+        "pct": pct,
+        "files": {"mv-theft-compare-x/dash.png": "aGVsbG8="},
     }
 
 
@@ -84,15 +94,13 @@ async def test_workflow_dry_run(temporal_env):
     ):
         handle = await temporal_env.client.start_workflow(
             "car-theft-stats-refresh",
-            {"dry_run": True},
+            {"years": [2026], "dry_run": True},
             id="test-car-theft-refresh",
             task_queue="test-task-queue",
             execution_timeout=WORKFLOW_EXECUTION_TIMEOUT,
         )
         result = await asyncio.wait_for(handle.result(), timeout=45)
-        assert result["total"] == 2
-        assert result["prior_year_total"] == 2
-        assert result["yoy_pct"] == 0.0
-        assert result["arrest_rate_pct"] == 50.0
+        assert result["counts"]["2026"] == {"b": 1, "a": 2}
+        assert result["a_vs_b_pct"]["2026"] == 100.0
         assert result["pushed"] is False
-        assert result["files"] == ["mv-theft-x/dash.png"]
+        assert result["window_a"] == "Nov 19 - Dec 31"

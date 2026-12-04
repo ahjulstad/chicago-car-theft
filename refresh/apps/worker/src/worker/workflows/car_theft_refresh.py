@@ -12,50 +12,57 @@ MV_THEFT_WHERE = (
     "(primary_type='MOTOR VEHICLE THEFT' OR "
     "(primary_type='THEFT' AND description='MOTOR VEHICLE THEFT'))"
 )
+DEFAULT_YEARS = [2024, 2025, 2026]
 
 
 class RefreshInput(pydantic.BaseModel):
     owner: str = "ahjulstad"
     repo: str = "chicago-car-theft"
     branch: str = "vibe/mv-theft-dashboard-2609e8"
-    window_days: int = 92
+    years: list[int] = DEFAULT_YEARS
     dry_run: bool = False
 
 
 class RefreshOutput(pydantic.BaseModel):
-    window_start: str
-    window_end: str
-    total: int
-    prior_year_total: int
-    yoy_pct: float
-    arrest_rate_pct: float
+    window_b: str
+    window_a: str
+    counts: dict[str, dict[str, int]]
+    a_vs_b_pct: dict[str, float]
     files: list[str]
     pushed: bool
 
 
-def _minus_one_year(d: date) -> date:
-    try:
-        return d.replace(year=d.year - 1)
-    except ValueError:
-        return d.replace(year=d.year - 1, day=28)
-
-
-def compute_window(now: date, window_days: int) -> tuple[date, date, date, date]:
-    end = now
-    start = end - timedelta(days=window_days)
-    return start, end, _minus_one_year(start), _minus_one_year(end)
-
-
-def summarize(rows: list[dict], rows_prev: list[dict]) -> dict:
-    total = len(rows)
-    arrests = sum(1 for r in rows if str(r.get("arrest")).lower() == "true")
-    prev = len(rows_prev)
+def year_windows(year: int) -> dict[str, date]:
     return {
-        "total": total,
-        "prior_year_total": prev,
-        "yoy_pct": round((total - prev) / prev * 100, 1) if prev else 0.0,
-        "arrest_rate_pct": round(arrests / total * 100, 1) if total else 0.0,
+        "fetch_start": date(year, 10, 1),
+        "fetch_end": date(year + 1, 1, 1),
+        "b_start": date(year, 10, 1),
+        "b_end": date(year, 11, 19),
+        "a_start": date(year, 11, 19),
+        "a_end": date(year + 1, 1, 1),
     }
+
+
+def split_windows(rows: list[dict], year: int) -> tuple[list[dict], list[dict]]:
+    w = year_windows(year)
+    b, a = [], []
+    for r in rows:
+        d = date.fromisoformat(str(r["date"])[:10])
+        if w["b_start"] <= d < w["b_end"]:
+            b.append(r)
+        elif w["a_start"] <= d < w["a_end"]:
+            a.append(r)
+    return b, a
+
+
+def count_rows(rows_b: list[dict], rows_a: list[dict]) -> dict:
+    return {"b": len(rows_b), "a": len(rows_a)}
+
+
+def a_vs_b(rows_b: list[dict], rows_a: list[dict]) -> float:
+    if not rows_b:
+        return 0.0
+    return round((len(rows_a) - len(rows_b)) / len(rows_b) * 100, 1)
 
 
 def _socrata_fetch(start: str, end: str) -> list[dict]:
@@ -73,17 +80,20 @@ def _socrata_fetch(start: str, end: str) -> list[dict]:
         return json.loads(resp.read().decode())
 
 
-@workflows.activity(name="fetch-mv-thefts", start_to_close_timeout=timedelta(minutes=5))
-async def fetch_mv_thefts(start: str, end: str) -> list[dict]:
+@workflows.activity(
+    name="fetch-year-range", start_to_close_timeout=timedelta(minutes=5)
+)
+async def fetch_year_range(start: str, end: str) -> list[dict]:
     return _socrata_fetch(start, end)
 
 
-@workflows.activity(name="build-dashboard", start_to_close_timeout=timedelta(minutes=5))
-async def build_dashboard(
-    rows: list[dict],
-    rows_prev: list[dict],
-    window_start: str,
-    window_end: str,
+@workflows.activity(
+    name="build-compare-dashboard", start_to_close_timeout=timedelta(minutes=5)
+)
+async def build_compare_dashboard(
+    year_rows: dict[str, list[dict]],
+    years: list[int],
+    run_date: str,
 ) -> dict:
     import io
 
@@ -95,126 +105,170 @@ async def build_dashboard(
     import numpy as np
     import pandas as pd
 
-    stats = summarize(rows, rows_prev)
-    df = pd.DataFrame(rows)
-    df_prev = pd.DataFrame(rows_prev)
-    if not df.empty:
-        df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
-    if not df_prev.empty:
-        df_prev["date"] = pd.to_datetime(df_prev["date"]).dt.tz_localize(None)
+    per_year = {}
+    frames = {}
+    for y in years:
+        rows = year_rows[str(y)]
+        b, a = split_windows(rows, y)
+        per_year[y] = {"b": b, "a": a}
+        frames[y] = pd.DataFrame(rows)
+        if not frames[y].empty:
+            frames[y]["date"] = pd.to_datetime(frames[y]["date"]).dt.tz_localize(None)
 
-    dir_name = f"mv-theft-{window_start.replace('-', '')}-{window_end.replace('-', '')}"
-    png_name = f"chicago_mv_theft_{window_start}_to_{window_end}.png"
+    latest = max(years)
+    df26 = frames[latest]
+    counts = {str(y): count_rows(per_year[y]["b"], per_year[y]["a"]) for y in years}
+    pct = {str(y): a_vs_b(per_year[y]["b"], per_year[y]["a"]) for y in years}
+
+    dir_name = f"mv-theft-compare-{min(years)}-{max(years)}"
+    png_name = f"chicago_mv_theft_compare_{min(years)}_{max(years)}.png"
 
     plt.rcParams.update(
         {"font.size": 10, "axes.titlesize": 12, "axes.titleweight": "bold"}
     )
     fig, axes = plt.subplots(2, 3, figsize=(17, 9.5))
     fig.suptitle(
-        f"Chicago Motor Vehicle Theft — CPD Reported Crimes\n{window_start} to {window_end} (rolling 3-month window)",
+        "Chicago Motor Vehicle Theft — CPD Reported Crimes\n"
+        f"Oct 1 – Nov 18 vs Nov 19 – Dec 31, {min(years)}–{max(years)} (data as of {run_date})",
         fontsize=15,
         fontweight="bold",
     )
 
     ax = axes[0, 0]
-    daily = (
-        df.set_index("date")
-        .resample("D")
-        .size()
-        .reindex(pd.date_range(window_start, window_end, freq="D"), fill_value=0)
-    )
-    ax.plot(
-        daily.index,
-        daily.values,
-        color="#c0392b",
-        lw=0.9,
-        alpha=0.55,
-        label="Daily reports",
-    )
-    ax.plot(
-        daily.index,
-        daily.rolling(7, center=True).mean(),
-        color="#2c3e50",
-        lw=2.2,
-        label="7-day avg",
-    )
-    ax.set_title("A. Daily theft reports")
-    ax.legend(frameon=False, fontsize=9)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
-
-    ax = axes[0, 1]
-    m_cur = (
-        df.groupby(df["date"].dt.to_period("M")).size()
-        if not df.empty
-        else pd.Series(dtype=int)
-    )
-    m_prev = (
-        df_prev.groupby(df_prev["date"].dt.to_period("M")).size()
-        if not df_prev.empty
-        else pd.Series(dtype=int)
-    )
-    months = sorted(set(m_cur.index) | set(m_prev.index))
-    x = np.arange(len(months))
+    x = np.arange(len(years))
     w = 0.38
     ax.bar(
         x - w / 2,
-        [int(m_prev.get(m, 0)) for m in months],
+        [counts[str(y)]["b"] for y in years],
         w,
-        color="#95a5a6",
-        label="Prior year",
+        color="#2c3e50",
+        label="Oct 1 – Nov 18",
     )
     ax.bar(
         x + w / 2,
-        [int(m_cur.get(m, 0)) for m in months],
+        [counts[str(y)]["a"] for y in years],
         w,
         color="#c0392b",
-        label="Current",
+        label="Nov 19 – Dec 31",
     )
-    ax.set_xticks(x, [str(m) for m in months])
-    ax.set_title("B. Monthly totals vs prior year")
+    for xi, y in zip(x, years):
+        ax.text(
+            xi - w / 2,
+            counts[str(y)]["b"] + 8,
+            str(counts[str(y)]["b"]),
+            ha="center",
+            fontsize=9,
+        )
+        ax.text(
+            xi + w / 2,
+            counts[str(y)]["a"] + 8,
+            str(counts[str(y)]["a"]),
+            ha="center",
+            fontsize=9,
+        )
+    ax.set_xticks(x, [str(y) for y in years])
+    ax.set_title("A. Thefts per period, by year")
+    ax.set_ylabel("Thefts")
+    ax.legend(frameon=False, fontsize=9)
+
+    ax = axes[0, 1]
+    ax.plot(
+        [str(y) for y in years],
+        [counts[str(y)]["b"] for y in years],
+        "o-",
+        color="#2c3e50",
+        label="Oct 1 – Nov 18",
+    )
+    ax.plot(
+        [str(y) for y in years],
+        [counts[str(y)]["a"] for y in years],
+        "s-",
+        color="#c0392b",
+        label="Nov 19 – Dec 31",
+    )
+    ax.set_title("B. Period totals across years")
+    ax.set_ylabel("Thefts")
     ax.legend(frameon=False, fontsize=9)
 
     ax = axes[0, 2]
-    dow = (
-        df["date"].dt.dayofweek.value_counts().reindex(range(7), fill_value=0)
-        if not df.empty
-        else pd.Series([0] * 7)
-    )
-    labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    ax.bar(labels, dow.values, color="#2c3e50")
-    ax.set_title("C. Reports by day of week")
+    ax.bar([str(y) for y in years], [pct[str(y)] for y in years], color="#e67e22")
+    for i, y in enumerate(years):
+        ax.text(
+            i,
+            pct[str(y)] + (0.5 if pct[str(y)] >= 0 else -1.5),
+            f"{pct[str(y)]:+.1f}%",
+            ha="center",
+            fontsize=9,
+        )
+    ax.axhline(0, color="grey", lw=0.8)
+    ax.set_title("C. Nov 19 – Dec 31 vs Oct 1 – Nov 18 (%)")
 
     ax = axes[1, 0]
-    hr = (
-        df["date"].dt.hour.value_counts().reindex(range(24), fill_value=0)
-        if not df.empty
-        else pd.Series([0] * 24)
-    )
-    ax.bar(hr.index, hr.values, color="#c0392b")
-    ax.set_title("D. Reports by hour of day")
-    ax.set_xlabel("Hour")
-    ax.set_xticks(range(0, 24, 2))
+    if not df26.empty:
+        daily = (
+            df26.set_index("date")
+            .resample("D")
+            .size()
+            .reindex(
+                pd.date_range(
+                    year_windows(latest)["fetch_start"],
+                    year_windows(latest)["a_end"] - timedelta(days=1),
+                    freq="D",
+                ),
+                fill_value=0,
+            )
+        )
+        ax.plot(
+            daily.index,
+            daily.values,
+            color="#c0392b",
+            lw=0.9,
+            alpha=0.55,
+            label="Daily reports",
+        )
+        ax.plot(
+            daily.index,
+            daily.rolling(7, center=True).mean(),
+            color="#2c3e50",
+            lw=2.2,
+            label="7-day avg",
+        )
+        ax.axvline(
+            pd.Timestamp(year_windows(latest)["a_start"]), color="grey", ls="--", lw=1
+        )
+        ax.text(
+            pd.Timestamp(year_windows(latest)["a_start"]),
+            ax.get_ylim()[1] * 0.9,
+            " Nov 19",
+            fontsize=8,
+            color="grey",
+        )
+    ax.set_title(f"D. Daily reports, {latest} (Oct 1 – Dec 31)")
+    ax.legend(frameon=False, fontsize=9)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
 
     ax = axes[1, 1]
-    if not df.empty:
-        ca = df["community_area"].dropna().astype(float).value_counts().head(10)
+    if not df26.empty:
+        dow = df26["date"].dt.dayofweek.value_counts().reindex(range(7), fill_value=0)
+        ax.bar(
+            ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            dow.values,
+            color="#2c3e50",
+        )
+    ax.set_title(f"E. Reports by day of week, {latest}")
+
+    ax = axes[1, 2]
+    if not df26.empty:
+        ca = df26["community_area"].dropna().astype(float).value_counts().head(10)
         ax.barh(
             [f"Area {int(a)}" for a in ca.index][::-1], ca.values[::-1], color="#2c3e50"
         )
-    ax.set_title("E. Top 10 community areas")
+        for i, v in enumerate(ca.values[::-1]):
+            ax.text(v + 3, i, str(v), va="center", fontsize=9)
+    ax.set_title(f"F. Top 10 community areas, {latest}")
+    ax.set_xlim(0, (ca.max() * 1.18) if not df26.empty else 1)
 
-    ax = axes[1, 2]
-    if not df.empty:
-        desc = df["description"].value_counts().head(8)
-        ax.barh(desc.index[::-1], desc.values[::-1], color="#c0392b")
-    ax.set_title("F. Vehicle type (top 8)")
-    ax.tick_params(axis="y", labelsize=8.5)
-
-    kpi = (
-        f"Window: {window_start} to {window_end}\n"
-        f"Total: {stats['total']:,}  ({stats['yoy_pct']:+.1f}% YoY)\n"
-        f"Arrest rate: {stats['arrest_rate_pct']:.1f}%"
-    )
+    kpi = "   ".join(f"{y}: A vs B {pct[str(y)]:+.1f}%" for y in years)
     fig.text(
         0.5,
         0.015,
@@ -236,16 +290,34 @@ async def build_dashboard(
     fig.savefig(buf, format="png", dpi=150)
     plt.close(fig)
 
+    summary_csv = pd.DataFrame(
+        [
+            {
+                "year": y,
+                "oct1_nov18": counts[str(y)]["b"],
+                "nov19_dec31": counts[str(y)]["a"],
+                "a_vs_b_pct": pct[str(y)],
+            }
+            for y in years
+        ]
+    ).to_csv(index=False)
+
     files = {
         f"{dir_name}/{png_name}": base64.b64encode(buf.getvalue()).decode(),
-        f"{dir_name}/mv_current.csv": base64.b64encode(
-            df.to_csv(index=False).encode()
-        ).decode(),
-        f"{dir_name}/mv_prior_year.csv": base64.b64encode(
-            df_prev.to_csv(index=False).encode()
-        ).decode(),
+        f"{dir_name}/summary.csv": base64.b64encode(summary_csv.encode()).decode(),
     }
-    return {"stats": stats, "files": files, "dir": dir_name, "png": png_name}
+    for y in years:
+        files[f"{dir_name}/mv_{y}_oct_dec.csv"] = base64.b64encode(
+            frames[y].to_csv(index=False).encode()
+        ).decode()
+
+    return {
+        "counts": counts,
+        "pct": pct,
+        "files": files,
+        "dir": dir_name,
+        "png": png_name,
+    }
 
 
 def _push_one_file(
@@ -292,7 +364,7 @@ async def push_files_to_github(
     files: dict[str, str],
     message: str,
 ) -> list[str]:
-    token = os.environ["github_token"]
+    token = os.environ.get("GITHUB_TOKEN") or os.environ["github_token"]
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
@@ -309,13 +381,13 @@ class CarTheftStatsRefresh:
     @workflows.workflow.entrypoint
     async def run(self, data: RefreshInput) -> RefreshOutput:
         now = workflow.now().date()
-        start, end, pstart, pend = compute_window(now, data.window_days)
-        rows = await fetch_mv_thefts(start.isoformat(), end.isoformat())
-        rows_prev = await fetch_mv_thefts(pstart.isoformat(), pend.isoformat())
-        built = await build_dashboard(
-            rows, rows_prev, start.isoformat(), end.isoformat()
-        )
-        stats = built["stats"]
+        year_rows = {}
+        for y in data.years:
+            w = year_windows(y)
+            year_rows[str(y)] = await fetch_year_range(
+                w["fetch_start"].isoformat(), w["fetch_end"].isoformat()
+            )
+        built = await build_compare_dashboard(year_rows, data.years, now.isoformat())
 
         pushed = False
         if not data.dry_run:
@@ -324,17 +396,15 @@ class CarTheftStatsRefresh:
                 data.repo,
                 data.branch,
                 built["files"],
-                f"Refresh Chicago MV theft stats {start}..{end}",
+                f"Refresh Chicago MV theft comparison {min(data.years)}-{max(data.years)} ({now})",
             )
             pushed = True
 
         return RefreshOutput(
-            window_start=start.isoformat(),
-            window_end=end.isoformat(),
-            total=stats["total"],
-            prior_year_total=stats["prior_year_total"],
-            yoy_pct=stats["yoy_pct"],
-            arrest_rate_pct=stats["arrest_rate_pct"],
+            window_b="Oct 1 - Nov 18",
+            window_a="Nov 19 - Dec 31",
+            counts=built["counts"],
+            a_vs_b_pct=built["pct"],
             files=sorted(built["files"].keys()),
             pushed=pushed,
         )
