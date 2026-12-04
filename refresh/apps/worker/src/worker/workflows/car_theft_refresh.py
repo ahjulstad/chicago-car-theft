@@ -65,6 +65,29 @@ def a_vs_b(rows_b: list[dict], rows_a: list[dict]) -> float:
     return round((len(rows_a) - len(rows_b)) / len(rows_b) * 100, 1)
 
 
+def aggregate(rows: list[dict], year: int, detail: bool) -> dict:
+    b, a = split_windows(rows, year)
+    out = {"b": len(b), "a": len(a)}
+    if detail:
+        daily: dict[str, int] = {}
+        dow = [0] * 7
+        hour = [0] * 24
+        ca: dict[str, int] = {}
+        for r in rows:
+            d = date.fromisoformat(str(r["date"])[:10])
+            daily[str(d)] = daily.get(str(d), 0) + 1
+            dow[d.weekday()] += 1
+            hour[int(str(r["date"])[11:13])] += 1
+            area = str(r.get("community_area") or "")
+            if area:
+                ca[area] = ca.get(area, 0) + 1
+        out["daily"] = sorted(daily.items())
+        out["dow"] = dow
+        out["hour"] = hour
+        out["top_ca"] = sorted(ca.items(), key=lambda kv: kv[1], reverse=True)[:10]
+    return out
+
+
 def _socrata_fetch(start: str, end: str) -> list[dict]:
     import urllib.parse
     import urllib.request
@@ -83,17 +106,16 @@ def _socrata_fetch(start: str, end: str) -> list[dict]:
 @workflows.activity(
     name="fetch-year-range", start_to_close_timeout=timedelta(minutes=5)
 )
-async def fetch_year_range(start: str, end: str) -> list[dict]:
-    return _socrata_fetch(start, end)
+async def fetch_year_range(start: str, end: str, year: int, detail: bool) -> dict:
+    rows = _socrata_fetch(start, end)
+    return aggregate(rows, year, detail)
 
 
 @workflows.activity(
     name="build-compare-dashboard", start_to_close_timeout=timedelta(minutes=5)
 )
 async def build_compare_dashboard(
-    year_rows: dict[str, list[dict]],
-    years: list[int],
-    run_date: str,
+    year_agg: dict[str, dict], years: list[int], run_date: str
 ) -> dict:
     import io
 
@@ -105,20 +127,21 @@ async def build_compare_dashboard(
     import numpy as np
     import pandas as pd
 
-    per_year = {}
-    frames = {}
-    for y in years:
-        rows = year_rows[str(y)]
-        b, a = split_windows(rows, y)
-        per_year[y] = {"b": b, "a": a}
-        frames[y] = pd.DataFrame(rows)
-        if not frames[y].empty:
-            frames[y]["date"] = pd.to_datetime(frames[y]["date"]).dt.tz_localize(None)
-
     latest = max(years)
-    df26 = frames[latest]
-    counts = {str(y): count_rows(per_year[y]["b"], per_year[y]["a"]) for y in years}
-    pct = {str(y): a_vs_b(per_year[y]["b"], per_year[y]["a"]) for y in years}
+    counts = {
+        str(y): {"b": year_agg[str(y)]["b"], "a": year_agg[str(y)]["a"]} for y in years
+    }
+    pct = {
+        str(y): (
+            round(
+                (counts[str(y)]["a"] - counts[str(y)]["b"]) / counts[str(y)]["b"] * 100,
+                1,
+            )
+            if counts[str(y)]["b"]
+            else 0.0
+        )
+        for y in years
+    }
 
     dir_name = f"mv-theft-compare-{min(years)}-{max(years)}"
     png_name = f"chicago_mv_theft_compare_{min(years)}_{max(years)}.png"
@@ -203,20 +226,17 @@ async def build_compare_dashboard(
     ax.axhline(0, color="grey", lw=0.8)
     ax.set_title("C. Nov 19 – Dec 31 vs Oct 1 – Nov 18 (%)")
 
+    det = year_agg[str(latest)]
     ax = axes[1, 0]
-    if not df26.empty:
-        daily = (
-            df26.set_index("date")
-            .resample("D")
-            .size()
-            .reindex(
-                pd.date_range(
-                    year_windows(latest)["fetch_start"],
-                    year_windows(latest)["a_end"] - timedelta(days=1),
-                    freq="D",
-                ),
-                fill_value=0,
-            )
+    if det.get("daily"):
+        daily = pd.Series({pd.Timestamp(d): c for d, c in det["daily"]})
+        daily = daily.reindex(
+            pd.date_range(
+                year_windows(latest)["fetch_start"],
+                year_windows(latest)["a_end"] - timedelta(days=1),
+                freq="D",
+            ),
+            fill_value=0,
         )
         ax.plot(
             daily.index,
@@ -248,25 +268,23 @@ async def build_compare_dashboard(
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
 
     ax = axes[1, 1]
-    if not df26.empty:
-        dow = df26["date"].dt.dayofweek.value_counts().reindex(range(7), fill_value=0)
+    if det.get("dow"):
         ax.bar(
             ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-            dow.values,
+            det["dow"],
             color="#2c3e50",
         )
     ax.set_title(f"E. Reports by day of week, {latest}")
 
     ax = axes[1, 2]
-    if not df26.empty:
-        ca = df26["community_area"].dropna().astype(float).value_counts().head(10)
-        ax.barh(
-            [f"Area {int(a)}" for a in ca.index][::-1], ca.values[::-1], color="#2c3e50"
-        )
-        for i, v in enumerate(ca.values[::-1]):
+    if det.get("top_ca"):
+        labels = [f"Area {a}" for a, _ in det["top_ca"]][::-1]
+        vals = [c for _, c in det["top_ca"]][::-1]
+        ax.barh(labels, vals, color="#2c3e50")
+        for i, v in enumerate(vals):
             ax.text(v + 3, i, str(v), va="center", fontsize=9)
+        ax.set_xlim(0, max(vals) * 1.18)
     ax.set_title(f"F. Top 10 community areas, {latest}")
-    ax.set_xlim(0, (ca.max() * 1.18) if not df26.empty else 1)
 
     kpi = "   ".join(f"{y}: A vs B {pct[str(y)]:+.1f}%" for y in years)
     fig.text(
@@ -306,18 +324,7 @@ async def build_compare_dashboard(
         f"{dir_name}/{png_name}": base64.b64encode(buf.getvalue()).decode(),
         f"{dir_name}/summary.csv": base64.b64encode(summary_csv.encode()).decode(),
     }
-    for y in years:
-        files[f"{dir_name}/mv_{y}_oct_dec.csv"] = base64.b64encode(
-            frames[y].to_csv(index=False).encode()
-        ).decode()
-
-    return {
-        "counts": counts,
-        "pct": pct,
-        "files": files,
-        "dir": dir_name,
-        "png": png_name,
-    }
+    return {"counts": counts, "pct": pct, "files": files}
 
 
 def _push_one_file(
@@ -381,13 +388,17 @@ class CarTheftStatsRefresh:
     @workflows.workflow.entrypoint
     async def run(self, data: RefreshInput) -> RefreshOutput:
         now = workflow.now().date()
-        year_rows = {}
+        latest = max(data.years)
+        year_agg = {}
         for y in data.years:
             w = year_windows(y)
-            year_rows[str(y)] = await fetch_year_range(
-                w["fetch_start"].isoformat(), w["fetch_end"].isoformat()
+            year_agg[str(y)] = await fetch_year_range(
+                w["fetch_start"].isoformat(),
+                w["fetch_end"].isoformat(),
+                y,
+                y == latest,
             )
-        built = await build_compare_dashboard(year_rows, data.years, now.isoformat())
+        built = await build_compare_dashboard(year_agg, data.years, now.isoformat())
 
         pushed = False
         if not data.dry_run:

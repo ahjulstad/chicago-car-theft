@@ -32,46 +32,45 @@ def test_split_windows():
     assert len(a) == 2
 
 
+def test_aggregate_detail():
+    rows = [
+        {"date": "2026-10-15T10:00:00.000", "community_area": "25"},
+        {"date": "2026-11-19T10:00:00.000", "community_area": "25"},
+        {"date": "2026-12-05T22:00:00.000", "community_area": "8"},
+    ]
+    agg = mod.aggregate(rows, 2026, detail=True)
+    assert agg["b"] == 1
+    assert agg["a"] == 2
+    assert agg["hour"][22] == 1
+    assert agg["top_ca"][0] == ("25", 2)
+    slim = mod.aggregate(rows, 2026, detail=False)
+    assert "daily" not in slim
+
+
 def test_a_vs_b():
     assert mod.a_vs_b([1, 2, 3, 4], [1, 2, 3, 4, 5]) == 25.0
     assert mod.a_vs_b([], [1]) == 0.0
 
 
 @workflows.activity(name="fetch-year-range")
-async def stub_fetch(start: str, end: str) -> list[dict]:
-    return [
-        {
-            "date": "2026-10-15T10:00:00.000",
-            "description": "AUTOMOBILE",
-            "arrest": "false",
-            "community_area": "25",
-            "location_description": "STREET",
-        },
-        {
-            "date": "2026-11-19T10:00:00.000",
-            "description": "AUTOMOBILE",
-            "arrest": "true",
-            "community_area": "25",
-            "location_description": "STREET",
-        },
-        {
-            "date": "2026-12-05T10:00:00.000",
-            "description": "AUTOMOBILE",
-            "arrest": "false",
-            "community_area": "8",
-            "location_description": "STREET",
-        },
+async def stub_fetch(start: str, end: str, year: int, detail: bool) -> dict:
+    rows = [
+        {"date": "2026-10-15T10:00:00.000", "community_area": "25"},
+        {"date": "2026-11-19T10:00:00.000", "community_area": "25"},
+        {"date": "2026-12-05T10:00:00.000", "community_area": "8"},
     ]
+    return mod.aggregate(rows, year, detail)
 
 
 @workflows.activity(name="build-compare-dashboard")
-async def stub_build(year_rows: dict, years: list, run_date: str) -> dict:
-    counts = {}
-    pct = {}
-    for y in years:
-        b, a = mod.split_windows(year_rows[str(y)], y)
-        counts[str(y)] = mod.count_rows(b, a)
-        pct[str(y)] = mod.a_vs_b(b, a)
+async def stub_build(year_agg: dict, years: list, run_date: str) -> dict:
+    counts = {
+        str(y): {"b": year_agg[str(y)]["b"], "a": year_agg[str(y)]["a"]} for y in years
+    }
+    pct = {
+        str(y): mod.a_vs_b([0] * counts[str(y)]["b"], [0] * counts[str(y)]["a"])
+        for y in years
+    }
     return {
         "counts": counts,
         "pct": pct,
