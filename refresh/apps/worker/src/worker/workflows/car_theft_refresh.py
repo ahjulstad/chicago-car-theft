@@ -292,7 +292,7 @@ async def push_files_to_github(
     files: dict[str, str],
     message: str,
 ) -> list[str]:
-    token = os.environ["GITHUB_TOKEN"]
+    token = os.environ["github_token"]
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
