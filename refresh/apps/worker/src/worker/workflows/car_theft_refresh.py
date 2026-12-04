@@ -1,4 +1,5 @@
 import base64
+import calendar
 import json
 import os
 from datetime import date, timedelta
@@ -13,6 +14,8 @@ MV_THEFT_WHERE = (
     "(primary_type='THEFT' AND description='MOTOR VEHICLE THEFT'))"
 )
 DEFAULT_YEARS = [2024, 2025, 2026]
+DAYS_PER_MONTH = 30.4375
+MONTH_LABELS = {"10": "Oct", "11": "Nov", "12": "Dec"}
 
 
 class RefreshInput(pydantic.BaseModel):
@@ -27,7 +30,9 @@ class RefreshOutput(pydantic.BaseModel):
     window_b: str
     window_a: str
     counts: dict[str, dict[str, int]]
+    window_rates: dict[str, dict[str, float]]
     a_vs_b_pct: dict[str, float]
+    monthly_rates: dict[str, dict[str, float]]
     files: list[str]
     pushed: bool
 
@@ -40,6 +45,14 @@ def year_windows(year: int) -> dict[str, date]:
         "b_end": date(year, 11, 19),
         "a_start": date(year, 11, 19),
         "a_end": date(year + 1, 1, 1),
+    }
+
+
+def window_days(year: int) -> dict[str, int]:
+    w = year_windows(year)
+    return {
+        "b": (w["b_end"] - w["b_start"]).days,
+        "a": (w["a_end"] - w["a_start"]).days,
     }
 
 
@@ -59,15 +72,25 @@ def count_rows(rows_b: list[dict], rows_a: list[dict]) -> dict:
     return {"b": len(rows_b), "a": len(rows_a)}
 
 
-def a_vs_b(rows_b: list[dict], rows_a: list[dict]) -> float:
-    if not rows_b:
+def rate_per_month(count: int, days: int) -> float:
+    if days <= 0:
         return 0.0
-    return round((len(rows_a) - len(rows_b)) / len(rows_b) * 100, 1)
+    return round(count / days * DAYS_PER_MONTH, 1)
+
+
+def pct_change(b: float, a: float) -> float:
+    if b <= 0:
+        return 0.0
+    return round((a - b) / b * 100, 1)
 
 
 def aggregate(rows: list[dict], year: int, detail: bool) -> dict:
     b, a = split_windows(rows, year)
-    out = {"b": len(b), "a": len(a)}
+    monthly: dict[str, int] = {}
+    for r in rows:
+        m = str(r["date"])[5:7]
+        monthly[m] = monthly.get(m, 0) + 1
+    out = {"b": len(b), "a": len(a), "monthly": monthly}
     if detail:
         daily: dict[str, int] = {}
         dow = [0] * 7
@@ -131,15 +154,25 @@ async def build_compare_dashboard(
     counts = {
         str(y): {"b": year_agg[str(y)]["b"], "a": year_agg[str(y)]["a"]} for y in years
     }
+    wd = {str(y): window_days(y) for y in years}
+    window_rates = {
+        str(y): {
+            "b": rate_per_month(counts[str(y)]["b"], wd[str(y)]["b"]),
+            "a": rate_per_month(counts[str(y)]["a"], wd[str(y)]["a"]),
+        }
+        for y in years
+    }
     pct = {
-        str(y): (
-            round(
-                (counts[str(y)]["a"] - counts[str(y)]["b"]) / counts[str(y)]["b"] * 100,
-                1,
+        str(y): pct_change(window_rates[str(y)]["b"], window_rates[str(y)]["a"])
+        for y in years
+    }
+    monthly_rates = {
+        str(y): {
+            m: rate_per_month(
+                year_agg[str(y)]["monthly"].get(m, 0), calendar.monthrange(y, int(m))[1]
             )
-            if counts[str(y)]["b"]
-            else 0.0
-        )
+            for m in ("10", "11", "12")
+        }
         for y in years
     }
 
@@ -151,67 +184,64 @@ async def build_compare_dashboard(
     )
     fig, axes = plt.subplots(2, 3, figsize=(17, 9.5))
     fig.suptitle(
-        "Chicago Motor Vehicle Theft — CPD Reported Crimes\n"
+        "Chicago Motor Vehicle Theft — CPD Reported Crimes (monthly rates, thefts per 30 days)\n"
         f"Oct 1 – Nov 18 vs Nov 19 – Dec 31, {min(years)}–{max(years)} (data as of {run_date})",
         fontsize=15,
         fontweight="bold",
     )
 
+    colors = {2024: "#95a5a6", 2025: "#2c3e50", 2026: "#c0392b"}
+
     ax = axes[0, 0]
+    months = ["10", "11", "12"]
+    x = np.arange(3)
+    w = 0.26
+    for i, y in enumerate(years):
+        vals = [monthly_rates[str(y)][m] for m in months]
+        ax.bar(x + (i - 1) * w, vals, w, color=colors[y], label=str(y))
+        for xi, v in zip(x + (i - 1) * w, vals):
+            ax.text(xi, v + 3, f"{v:.0f}", ha="center", fontsize=8)
+    ax.set_xticks(x, [MONTH_LABELS[m] for m in months])
+    ax.set_title("A. Monthly rate by month and year")
+    ax.set_ylabel("Thefts per 30 days")
+    ax.legend(frameon=False, fontsize=9)
+
+    ax = axes[0, 1]
     x = np.arange(len(years))
     w = 0.38
     ax.bar(
         x - w / 2,
-        [counts[str(y)]["b"] for y in years],
+        [window_rates[str(y)]["b"] for y in years],
         w,
         color="#2c3e50",
-        label="Oct 1 – Nov 18",
+        label="Oct 1 – Nov 18 (49d)",
     )
     ax.bar(
         x + w / 2,
-        [counts[str(y)]["a"] for y in years],
+        [window_rates[str(y)]["a"] for y in years],
         w,
         color="#c0392b",
-        label="Nov 19 – Dec 31",
+        label="Nov 19 – Dec 31 (43d)",
     )
     for xi, y in zip(x, years):
         ax.text(
             xi - w / 2,
-            counts[str(y)]["b"] + 8,
-            str(counts[str(y)]["b"]),
+            window_rates[str(y)]["b"] + 3,
+            f"{window_rates[str(y)]['b']:.0f}",
             ha="center",
             fontsize=9,
         )
         ax.text(
             xi + w / 2,
-            counts[str(y)]["a"] + 8,
-            str(counts[str(y)]["a"]),
+            window_rates[str(y)]["a"] + 3,
+            f"{window_rates[str(y)]['a']:.0f}",
             ha="center",
             fontsize=9,
         )
     ax.set_xticks(x, [str(y) for y in years])
-    ax.set_title("A. Thefts per period, by year")
-    ax.set_ylabel("Thefts")
-    ax.legend(frameon=False, fontsize=9)
-
-    ax = axes[0, 1]
-    ax.plot(
-        [str(y) for y in years],
-        [counts[str(y)]["b"] for y in years],
-        "o-",
-        color="#2c3e50",
-        label="Oct 1 – Nov 18",
-    )
-    ax.plot(
-        [str(y) for y in years],
-        [counts[str(y)]["a"] for y in years],
-        "s-",
-        color="#c0392b",
-        label="Nov 19 – Dec 31",
-    )
-    ax.set_title("B. Period totals across years")
-    ax.set_ylabel("Thefts")
-    ax.legend(frameon=False, fontsize=9)
+    ax.set_title("B. Period rates (per 30 days), by year")
+    ax.set_ylabel("Thefts per 30 days")
+    ax.legend(frameon=False, fontsize=8)
 
     ax = axes[0, 2]
     ax.bar([str(y) for y in years], [pct[str(y)] for y in years], color="#e67e22")
@@ -224,7 +254,7 @@ async def build_compare_dashboard(
             fontsize=9,
         )
     ax.axhline(0, color="grey", lw=0.8)
-    ax.set_title("C. Nov 19 – Dec 31 vs Oct 1 – Nov 18 (%)")
+    ax.set_title("C. Rate change: after vs before (%)")
 
     det = year_agg[str(latest)]
     ax = axes[1, 0]
@@ -286,11 +316,11 @@ async def build_compare_dashboard(
         ax.set_xlim(0, max(vals) * 1.18)
     ax.set_title(f"F. Top 10 community areas, {latest}")
 
-    kpi = "   ".join(f"{y}: A vs B {pct[str(y)]:+.1f}%" for y in years)
+    kpi = "   ".join(f"{y}: {pct[str(y)]:+.1f}%" for y in years)
     fig.text(
         0.5,
         0.015,
-        kpi,
+        f"Rate change after vs before:  {kpi}",
         ha="center",
         fontsize=10,
         bbox={"boxstyle": "round,pad=0.5", "fc": "#f4f6f7", "ec": "#bdc3c7"},
@@ -308,23 +338,32 @@ async def build_compare_dashboard(
     fig.savefig(buf, format="png", dpi=150)
     plt.close(fig)
 
-    summary_csv = pd.DataFrame(
-        [
-            {
-                "year": y,
-                "oct1_nov18": counts[str(y)]["b"],
-                "nov19_dec31": counts[str(y)]["a"],
-                "a_vs_b_pct": pct[str(y)],
-            }
-            for y in years
-        ]
-    ).to_csv(index=False)
+    summary_rows = []
+    for y in years:
+        row = {
+            "year": y,
+            "b_count": counts[str(y)]["b"],
+            "a_count": counts[str(y)]["a"],
+            "b_rate_per_30d": window_rates[str(y)]["b"],
+            "a_rate_per_30d": window_rates[str(y)]["a"],
+            "a_vs_b_pct": pct[str(y)],
+        }
+        for m in months:
+            row[f"rate_{MONTH_LABELS[m].lower()}_per_30d"] = monthly_rates[str(y)][m]
+        summary_rows.append(row)
+    summary_csv = pd.DataFrame(summary_rows).to_csv(index=False)
 
     files = {
         f"{dir_name}/{png_name}": base64.b64encode(buf.getvalue()).decode(),
         f"{dir_name}/summary.csv": base64.b64encode(summary_csv.encode()).decode(),
     }
-    return {"counts": counts, "pct": pct, "files": files}
+    return {
+        "counts": counts,
+        "window_rates": window_rates,
+        "pct": pct,
+        "monthly_rates": monthly_rates,
+        "files": files,
+    }
 
 
 def _push_one_file(
@@ -415,7 +454,9 @@ class CarTheftStatsRefresh:
             window_b="Oct 1 - Nov 18",
             window_a="Nov 19 - Dec 31",
             counts=built["counts"],
+            window_rates=built["window_rates"],
             a_vs_b_pct=built["pct"],
+            monthly_rates=built["monthly_rates"],
             files=sorted(built["files"].keys()),
             pushed=pushed,
         )

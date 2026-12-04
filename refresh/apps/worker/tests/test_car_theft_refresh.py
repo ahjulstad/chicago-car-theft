@@ -43,13 +43,17 @@ def test_aggregate_detail():
     assert agg["a"] == 2
     assert agg["hour"][22] == 1
     assert agg["top_ca"][0] == ("25", 2)
+    assert agg["monthly"] == {"10": 1, "11": 1, "12": 1}
     slim = mod.aggregate(rows, 2026, detail=False)
     assert "daily" not in slim
 
 
-def test_a_vs_b():
-    assert mod.a_vs_b([1, 2, 3, 4], [1, 2, 3, 4, 5]) == 25.0
-    assert mod.a_vs_b([], [1]) == 0.0
+def test_rates():
+    assert mod.rate_per_month(49, 49) == 30.4
+    assert mod.rate_per_month(0, 49) == 0.0
+    assert mod.pct_change(100.0, 80.0) == -20.0
+    wd = mod.window_days(2026)
+    assert wd == {"b": 49, "a": 43}
 
 
 @workflows.activity(name="fetch-year-range")
@@ -67,13 +71,22 @@ async def stub_build(year_agg: dict, years: list, run_date: str) -> dict:
     counts = {
         str(y): {"b": year_agg[str(y)]["b"], "a": year_agg[str(y)]["a"]} for y in years
     }
-    pct = {
-        str(y): mod.a_vs_b([0] * counts[str(y)]["b"], [0] * counts[str(y)]["a"])
+    wd = mod.window_days(years[0])
+    rates = {
+        str(y): {
+            "b": mod.rate_per_month(counts[str(y)]["b"], wd["b"]),
+            "a": mod.rate_per_month(counts[str(y)]["a"], wd["a"]),
+        }
         for y in years
+    }
+    pct = {
+        str(y): mod.pct_change(rates[str(y)]["b"], rates[str(y)]["a"]) for y in years
     }
     return {
         "counts": counts,
         "pct": pct,
+        "window_rates": rates,
+        "monthly_rates": {},
         "files": {"mv-theft-compare-x/dash.png": "aGVsbG8="},
     }
 
@@ -101,5 +114,6 @@ async def test_workflow_dry_run(temporal_env):
         result = await asyncio.wait_for(handle.result(), timeout=45)
         assert result["counts"]["2026"] == {"b": 1, "a": 2}
         assert result["a_vs_b_pct"]["2026"] == 100.0
+        assert result["window_rates"]["2026"]["b"] == 30.4
         assert result["pushed"] is False
         assert result["window_a"] == "Nov 19 - Dec 31"
